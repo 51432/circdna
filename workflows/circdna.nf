@@ -1,18 +1,8 @@
 /*
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    PRINT PARAMS SUMMARY
+    IMPORT MODULES / SUBWORKFLOWS / FUNCTIONS
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
-
-include { paramsSummaryLog; paramsSummaryMap } from 'plugin/nf-validation'
-
-def logo = NfcoreTemplate.logo(workflow, params.monochrome_logs)
-def citation = '\n' + WorkflowMain.citation(workflow) + '\n'
-def summary_params = paramsSummaryMap(workflow)
-
-// Print parameter summary log to screen
-log.info logo + paramsSummaryLog(workflow) + citation
-WorkflowCircdna.initialise(params, log)
 
 if (params.fasta) { ch_fasta =  Channel.fromPath(params.fasta) } else { exit 1, 'Fasta reference genome not specified!' }
 
@@ -92,7 +82,6 @@ ch_multiqc_custom_methods_description = params.multiqc_methods_description ? fil
 //
 // SUBWORKFLOW: Consisting of a mix of local and nf-core/modules
 //
-include { INPUT_CHECK           } from '../subworkflows/local/input_check'
 
 /*
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -100,7 +89,11 @@ include { INPUT_CHECK           } from '../subworkflows/local/input_check'
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
-include { CUSTOM_DUMPSOFTWAREVERSIONS } from '../modules/nf-core/custom/dumpsoftwareversions/main'
+// include { CUSTOM_DUMPSOFTWAREVERSIONS } from '../modules/nf-core/custom/dumpsoftwareversions/main'
+include { paramsSummaryMap       } from 'plugin/nf-schema'
+include { paramsSummaryMultiqc   } from '../subworkflows/nf-core/utils_nfcore_pipeline'
+include { softwareVersionsToYAML } from '../subworkflows/nf-core/utils_nfcore_pipeline'
+include { methodsDescriptionText } from '../subworkflows/local/utils_nfcore_circdna_pipeline'
 
 
 // CONCATENATE FASTQ
@@ -116,9 +109,10 @@ include { TRIMGALORE    }    from '../modules/nf-core/trimgalore/main'
 include { BWA_INDEX     }   from '../modules/nf-core/bwa/index/main'
 
 // Alignment
-include { BWA_MEM                                   }   from '../modules/local/bwa/mem/main'
+include { BWA_MEM                                   }   from '../modules/nf-core/bwa/mem/main'
 include { SAMTOOLS_SORT as SAMTOOLS_SORT_BAM        }   from '../modules/nf-core/samtools/sort/main'
 include { SAMTOOLS_INDEX as SAMTOOLS_INDEX_BAM      }   from '../modules/nf-core/samtools/index/main'
+include { PICARD_ADDORREPLACEREADGROUPS             }   from '../modules/nf-core/picard/addorreplacereadgroups/main'
 
 // PICARD
 include { SAMTOOLS_FAIDX                            }   from '../modules/nf-core/samtools/faidx/main'
@@ -146,20 +140,20 @@ include { BEDTOOLS_SPLITBAM2BED                     }     from '../modules/local
 include { CIRCLEFINDER                              }     from '../modules/local/circlefinder.nf'
 
 // CIRCexplorer2
-include { CIRCEXPLORER2_PARSE       }     from '../modules/local/circexplorer2/parse.nf'
+include { CIRCEXPLORER2_PARSE       }     from '../modules/nf-core/circexplorer2/parse/main.nf'
 
 // AmpliconArchitect
 include { AMPLICONSUITE                                 }     from '../modules/local/ampliconsuite/ampliconsuite.nf'
 
 // Unicycler
-include { UNICYCLER           }     from '../modules/local/unicycler/main.nf'
+include { UNICYCLER           }     from '../modules/nf-core/unicycler/main'
 include { SEQTK_SEQ           }     from '../modules/local/seqtk/seq.nf'
 include { GETCIRCULARREADS    }     from '../modules/local/getcircularreads.nf'
 include { MINIMAP2_ALIGN      }     from '../modules/nf-core/minimap2/align/main.nf'
 
 
 // MULTIQC
-include { MULTIQC }     from '../modules/local/multiqc/main.nf'
+include { MULTIQC }     from '../modules/nf-core/multiqc/main.nf'
 
 /*
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -167,11 +161,17 @@ include { MULTIQC }     from '../modules/local/multiqc/main.nf'
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 */
 
-// Info required for completion email and summary
-def multiqc_report = []
-
 workflow CIRCDNA {
+    take:
+    samplesheet
+
+    main:
     ch_versions = Channel.empty()
+    ch_versions_topic = Channel.topic('versions')
+        .map { process, tool, version ->
+            "${process}:\n    ${tool}: ${version.toString().trim()}"
+        }
+    multiqc_report = Channel.empty()
 
     // Define Empty Channels for MultiQC
     ch_samtools_stats           = Channel.empty()
@@ -187,24 +187,23 @@ workflow CIRCDNA {
         //
         // SUBWORKFLOW: Read in samplesheet, validate and stage input files
         //
-        INPUT_CHECK (
-            file(params.input)
-        )
-        .reads
-        .map {
-            meta, fastq ->
-                meta.id = meta.id.split('_')[0..-2].join('_')
-                [ meta, fastq ] }
-        .groupTuple(by: [0])
+        samplesheet
+        .map { meta, fastq ->
+            meta.id = meta.id.replaceFirst(/_T\\d+$/, '')
+            def files = fastq instanceof List ? fastq : [ fastq ]
+            def expected = meta.single_end ? 1 : 2
+            if (files.size() < expected) {
+                error("Unexpected number of FASTQ files for sample ${meta.id}: ${files.size()}")
+            }
+            [ meta, files.flatten() ]
+        }
         .branch {
-            meta, fastq ->
-                single  : fastq.size() == 1
-                    return [ meta, fastq.flatten() ]
-                multiple: fastq.size() > 1
-                    return [ meta, fastq.flatten() ]
+            meta, files ->
+                def expected = meta.single_end ? 1 : 2
+                single   : files.size() == expected
+                multiple : files.size() > expected
         }
         .set { ch_fastq }
-        ch_versions = ch_versions.mix(INPUT_CHECK.out.versions)
 
         //
         // MODULE: Concatenate FASTQs from the same samples
@@ -216,8 +215,6 @@ workflow CIRCDNA {
         .mix(ch_fastq.single)
         .set { ch_cat_fastq }
 
-        ch_versions = ch_versions.mix(CAT_FASTQ.out.versions)
-
 
         //
         // MODULE: Run FastQC
@@ -227,7 +224,6 @@ workflow CIRCDNA {
             FASTQC (
                 ch_cat_fastq
             )
-            ch_versions         = ch_versions.mix(FASTQC.out.versions)
             ch_fastqc_multiqc   = FASTQC.out.zip
         }
 
@@ -241,9 +237,8 @@ workflow CIRCDNA {
             ch_trimmed_reads            = TRIMGALORE.out.reads
             ch_trimgalore_multiqc       = TRIMGALORE.out.zip
             ch_trimgalore_multiqc_log   = TRIMGALORE.out.log
-            ch_versions                 = ch_versions.mix(TRIMGALORE.out.versions)
         } else {
-            ch_trimmed_reads            = INPUT_CHECK.out.reads
+            ch_trimmed_reads            = ch_cat_fastq
             ch_trimgalore_multiqc       = Channel.empty()
             ch_trimgalore_multiqc_log   = Channel.empty()
         }
@@ -258,7 +253,6 @@ workflow CIRCDNA {
                 ch_fasta_meta
             )
             ch_bwa_index = BWA_INDEX.out.index.map{ meta, index -> ["bwa_index", index] }.collect()
-            ch_versions = ch_versions.mix(BWA_INDEX.out.versions)
         }
 
 
@@ -270,40 +264,43 @@ workflow CIRCDNA {
             BWA_MEM (
                 ch_trimmed_reads,
                 ch_bwa_index,
+                ch_fasta_meta,
                 Channel.value(true)
             )
-            ch_bam_sorted   = BWA_MEM.out.bam
+            ch_bam_sorted = BWA_MEM.out.bam
             ch_full_bam_sorted   = BWA_MEM.out.bam
             ch_bwa_sorted   = BWA_MEM.out.bam
-            ch_versions = ch_versions.mix(BWA_MEM.out.versions)
 
             // SAMTOOLS INDEX SORTED BAM
             SAMTOOLS_INDEX_BAM (
                 ch_bam_sorted
             )
-            ch_versions = ch_versions.mix(SAMTOOLS_INDEX_BAM.out.versions)
         }
     } else if (params.input_format == "BAM") {
         // Use BAM Files as input
-        INPUT_CHECK (
-            file(params.input)
-        )
+        samplesheet
+        .map { meta, bams ->
+            def bam_list = bams instanceof List ? bams : [ bams ]
+            if (bam_list.size() != 1) {
+                error("Multiple BAMs per sample are not supported: ${meta.id}")
+            }
+            [ meta, bam_list[0] ]
+        }
+        .set { ch_bam_input }
         if (!params.bam_sorted){
             SAMTOOLS_SORT_BAM (
-                INPUT_CHECK.out.reads
+                ch_bam_input
             )
-            ch_versions         = ch_versions.mix(SAMTOOLS_SORT_BAM.out.versions)
             ch_bam_sorted       = SAMTOOLS_SORT_BAM.out.bam
         } else {
-            ch_bam_sorted       = INPUT_CHECK.out.reads
-            ch_full_bam_sorted  = INPUT_CHECK.out.reads
-            ch_bwa_sorted       = INPUT_CHECK.out.reads
+            ch_bam_sorted       = ch_bam_input
+            ch_full_bam_sorted  = ch_bam_input
+            ch_bwa_sorted       = ch_bam_input
         }
         // SAMTOOLS INDEX SORTED BAM
         SAMTOOLS_INDEX_BAM (
             ch_bam_sorted
         )
-        ch_versions = ch_versions.mix(SAMTOOLS_INDEX_BAM.out.versions)
         ch_fastqc_multiqc           = Channel.empty()
         ch_trimgalore_multiqc       = Channel.empty()
         ch_trimgalore_multiqc_log   = Channel.empty()
@@ -329,7 +326,6 @@ workflow CIRCDNA {
                     map { meta, bam, bai -> [meta, bam, bai] },
                     ch_fasta_meta
             )
-            ch_versions = ch_versions.mix(BAM_STATS_SAMTOOLS.out.versions)
             ch_samtools_stats               = BAM_STATS_SAMTOOLS.out.stats
             ch_samtools_flagstat            = BAM_STATS_SAMTOOLS.out.flagstat
             ch_samtools_idxstats            = BAM_STATS_SAMTOOLS.out.idxstats
@@ -343,9 +339,17 @@ workflow CIRCDNA {
                 [[], []]
             )
 
+            PICARD_ADDORREPLACEREADGROUPS (
+                ch_bam_sorted,
+                ch_fasta_meta,
+                SAMTOOLS_FAIDX.out.fai
+            )
+
+            ch_bam_md_input = PICARD_ADDORREPLACEREADGROUPS.out.bam
+
             // MARK DUPLICATES IN BAM FILE
             BAM_MARKDUPLICATES_PICARD (
-                ch_bam_sorted,
+                ch_bam_md_input,
                 ch_fasta_meta,
                 SAMTOOLS_FAIDX.out.fai.collect()
             )
@@ -357,13 +361,11 @@ workflow CIRCDNA {
                     ch_fasta_meta,
                     []
                 )
-                ch_versions = ch_versions.mix(SAMTOOLS_VIEW_FILTER.out.versions)
 
                 // SORT FILTERED BAM FILE
                 SAMTOOLS_SORT_FILTERED (
                     SAMTOOLS_VIEW_FILTER.out.bam
                 )
-                ch_versions = ch_versions.mix(SAMTOOLS_SORT_FILTERED.out.versions)
 
                 // INDEX FILTERED BAM FILE
                 SAMTOOLS_INDEX_FILTERED (
@@ -372,7 +374,6 @@ workflow CIRCDNA {
 
                 ch_bam_sorted = SAMTOOLS_SORT_FILTERED.out.bam
                 ch_bam_sorted_bai = SAMTOOLS_INDEX_FILTERED.out.bai
-                ch_versions = ch_versions.mix(SAMTOOLS_INDEX_FILTERED.out.versions)
             }
             else {
                 ch_bam_sorted               = BAM_MARKDUPLICATES_PICARD.out.bam
@@ -381,7 +382,6 @@ workflow CIRCDNA {
                 ch_markduplicates_flagstat  = BAM_MARKDUPLICATES_PICARD.out.flagstat
                 ch_markduplicates_idxstats  = BAM_MARKDUPLICATES_PICARD.out.idxstats
                 ch_markduplicates_multiqc   = BAM_MARKDUPLICATES_PICARD.out.metrics
-                ch_versions = ch_versions.mix(BAM_MARKDUPLICATES_PICARD.out.versions)
             }
         } else {
                 ch_markduplicates_stats         = Channel.empty()
@@ -397,7 +397,6 @@ workflow CIRCDNA {
             file(params.mosek_license_dir),
             file(params.aa_data_repo)
         )
-        ch_versions = ch_versions.mix(AMPLICONSUITE.out.versions)
     }
 
     //
@@ -407,22 +406,18 @@ workflow CIRCDNA {
         SAMTOOLS_SORT_QNAME_CF (
             ch_full_bam_sorted
         )
-        ch_versions = ch_versions.mix(SAMTOOLS_SORT_QNAME_CF.out.versions)
 
         SAMBLASTER (
             SAMTOOLS_SORT_QNAME_CF.out.bam
         )
-        ch_versions = ch_versions.mix(SAMBLASTER.out.versions)
 
         BEDTOOLS_SPLITBAM2BED (
             SAMBLASTER.out.split_bam
         )
-        ch_versions = ch_versions.mix(BEDTOOLS_SPLITBAM2BED.out.versions)
 
         BEDTOOLS_SORTEDBAM2BED (
             ch_full_bam_sorted.join(ch_full_bam_sorted_bai)
         )
-        ch_versions = ch_versions.mix(BEDTOOLS_SORTEDBAM2BED.out.versions)
 
         ch_b2b_sorted = BEDTOOLS_SORTEDBAM2BED.out.conc_txt
         ch_b2b_split = BEDTOOLS_SPLITBAM2BED.out.split_txt
@@ -439,22 +434,18 @@ workflow CIRCDNA {
         SAMTOOLS_SORT_QNAME_CM (
             ch_bam_sorted
         )
-        ch_versions = ch_versions.mix(SAMTOOLS_SORT_QNAME_CM.out.versions)
 
         CIRCLEMAP_READEXTRACTOR (
             SAMTOOLS_SORT_QNAME_CM.out.bam
         )
-        ch_versions = ch_versions.mix(CIRCLEMAP_READEXTRACTOR.out.versions)
 
         SAMTOOLS_SORT_RE (
             CIRCLEMAP_READEXTRACTOR.out.bam
         )
-        ch_versions = ch_versions.mix(SAMTOOLS_SORT_RE.out.versions)
 
         SAMTOOLS_INDEX_RE (
             SAMTOOLS_SORT_RE.out.bam
         )
-        ch_versions = ch_versions.mix(SAMTOOLS_INDEX_RE.out.versions)
 
         // DEFINE CHANNELS FOR REALIGN AND REPEATS
         ch_qname_sorted_bam = SAMTOOLS_SORT_QNAME_CM.out.bam
@@ -468,7 +459,6 @@ workflow CIRCDNA {
             CIRCLEMAP_REPEATS (
                 ch_re_sorted_bam.join(ch_re_sorted_bai)
             )
-            ch_versions = ch_versions.mix(CIRCLEMAP_REPEATS.out.versions)
         }
 
         //
@@ -483,29 +473,30 @@ workflow CIRCDNA {
                     join(ch_bam_sorted_bai),
                 ch_fasta
             )
-            ch_versions = ch_versions.mix(CIRCLEMAP_REALIGN.out.versions)
         }
     }
 
 
     if (run_circexplorer2) {
+        ch_bam_sorted
+            .join(ch_bam_sorted_bai)
+            .map { meta, bam, bai -> [meta, bam] }
+            .set { ch_circexplorer2_input }
+
         CIRCEXPLORER2_PARSE (
-            ch_bam_sorted.join(ch_bam_sorted_bai)
+            ch_circexplorer2_input
         )
-        ch_versions = ch_versions.mix(CIRCEXPLORER2_PARSE.out.versions)
     }
 
     if (run_unicycler && params.input_format == "FASTQ") {
 
         UNICYCLER (
-            ch_trimmed_reads
+            ch_trimmed_reads.map { meta, reads -> [meta, reads, []] }
         )
-        ch_versions = ch_versions.mix(UNICYCLER.out.versions)
 
         SEQTK_SEQ (
             UNICYCLER.out.scaffolds
         )
-        ch_versions = ch_versions.mix(SEQTK_SEQ.out.versions)
 
         GETCIRCULARREADS (
             SEQTK_SEQ.out.fastq
@@ -520,75 +511,69 @@ workflow CIRCDNA {
             ch_fasta_meta,
             false,
             false,
+            false,
             false
         )
-        ch_versions = ch_versions.mix(MINIMAP2_ALIGN.out.versions)
     }
 
     //
     // MODULE: Pipeline reporting
     //
-    CUSTOM_DUMPSOFTWAREVERSIONS (
-        ch_versions.unique().collectFile(name: 'collated_versions.yml')
-    )
+//    CUSTOM_DUMPSOFTWAREVERSIONS (
+//        ch_versions.unique().collectFile(name: 'collated_versions.yml')
+//    )
+
+    //
+    // Collate and save software versions
+    //
+    softwareVersionsToYAML(ch_versions_topic)
+        .collectFile(
+            storeDir: "${params.outdir}/pipeline_info",
+            name: 'nf_core_'  +  'circdna_software_'  + 'mqc_'  + 'versions.yml',
+            sort: true,
+            newLine: true
+        ).set { ch_collated_versions }
 
     //
     // MODULE: MultiQC
     //
     if (!params.skip_multiqc) {
-        workflow_summary = WorkflowCircdna.paramsSummaryMultiqc(workflow, summary_params)
+        summary_params = paramsSummaryMap(workflow, parameters_schema: "nextflow_schema.json")
+        workflow_summary = paramsSummaryMultiqc(summary_params)
         ch_workflow_summary = Channel.value(workflow_summary)
 
-        methods_description    = WorkflowCircdna.methodsDescriptionText(workflow, ch_multiqc_custom_methods_description, params)
+        methods_description    = methodsDescriptionText(ch_multiqc_custom_methods_description)
         ch_methods_description = Channel.value(methods_description)
-            ch_multiqc_files = Channel.empty()
-        ch_multiqc_files = ch_multiqc_files.mix(ch_workflow_summary.collectFile(name: 'workflow_summary_mqc.yaml'))
-        ch_multiqc_files = ch_multiqc_files.mix(ch_methods_description.collectFile(name: 'methods_description_mqc.yaml'))
-        ch_multiqc_files = ch_multiqc_files.mix(CUSTOM_DUMPSOFTWAREVERSIONS.out.mqc_yml.collect())
+        ch_workflow_summary_file = ch_workflow_summary.collectFile(name: 'workflow_summary_mqc.yaml')
+        ch_methods_description_file = ch_methods_description.collectFile(name: 'methods_description_mqc.yaml')
+
+        ch_multiqc_files = ch_fastqc_multiqc.collect{it[1]}.ifEmpty([])
+            .mix(ch_trimgalore_multiqc.collect{it[1]}.ifEmpty([]))
+            .mix(ch_trimgalore_multiqc_log.collect{it[1]}.ifEmpty([]))
+            .mix(ch_samtools_stats.collect{it[1]}.ifEmpty([]))
+            .mix(ch_samtools_flagstat.collect{it[1]}.ifEmpty([]))
+            .mix(ch_samtools_idxstats.collect{it[1]}.ifEmpty([]))
+            .mix(ch_markduplicates_stats.collect{it[1]}.ifEmpty([]))
+            .mix(ch_markduplicates_flagstat.collect{it[1]}.ifEmpty([]))
+            .mix(ch_markduplicates_idxstats.collect{it[1]}.ifEmpty([]))
+            .mix(ch_markduplicates_multiqc.collect{it[1]}.ifEmpty([]))
+            .mix(ch_workflow_summary_file)
+            .mix(ch_collated_versions)
+            .mix(ch_methods_description_file)
 
         MULTIQC (
-            ch_multiqc_config,
-            ch_multiqc_custom_config.collect().ifEmpty([]),
-            CUSTOM_DUMPSOFTWAREVERSIONS.out.mqc_yml.collect(),
-            ch_workflow_summary.collectFile(name: 'workflow_summary_mqc.yaml'),
-            ch_fastqc_multiqc.collect{it[1]}.ifEmpty([]),
-            ch_trimgalore_multiqc.collect{it[1]}.ifEmpty([]),
-            ch_trimgalore_multiqc_log.collect{it[1]}.ifEmpty([]),
-            ch_samtools_stats.collect{it[1]}.ifEmpty([]),
-            ch_samtools_flagstat.collect{it[1]}.ifEmpty([]),
-            ch_samtools_idxstats.collect{it[1]}.ifEmpty([]),
-            ch_markduplicates_flagstat.collect{it[1]}.ifEmpty([]),
-            ch_markduplicates_stats.collect{it[1]}.ifEmpty([]),
-            ch_markduplicates_idxstats.collect{it[1]}.ifEmpty([]),
-            ch_markduplicates_multiqc.collect{it[1]}.ifEmpty([]),
+            ch_multiqc_files.collect(),
+            ch_multiqc_config.toList(),
+            ch_multiqc_custom_config.toList(),
+            ch_multiqc_logo.toList(),
+            [],
+            []
         )
         multiqc_report       = MULTIQC.out.report.toList()
     }
-}
 
-/*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-    COMPLETION EMAIL AND SUMMARY
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-*/
-
-
-workflow.onComplete {
-    if (params.email || params.email_on_fail) {
-        NfcoreTemplate.email(workflow, params, summary_params, projectDir, log, multiqc_report)
-    }
-    NfcoreTemplate.dump_parameters(workflow, params)
-    NfcoreTemplate.summary(workflow, params, log)
-    if (params.hook_url) {
-        NfcoreTemplate.IM_notification(workflow, params, summary_params, projectDir, log)
-    }
-}
-
-workflow.onError {
-    if (workflow.errorReport.contains("Process requirement exceeds available memory")) {
-        println("🛑 Default resources exceed availability 🛑 ")
-        println("💡 See here on how to configure pipeline: https://nf-co.re/docs/usage/configuration#tuning-workflow-resources 💡")
-    }
+    emit:
+    multiqc_report
 }
 
 /*
